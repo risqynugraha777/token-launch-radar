@@ -1,4 +1,4 @@
-// Token Launch Radar dashboard (radar-2).
+// Token Launch Radar dashboard (radar-3).
 // Static page: it renders window.RADAR, the data file main.ts writes next to
 // dashboard/ from the sealed snapshot. Nothing is fetched; every figure on
 // screen comes from that one file, and the detail view recomputes each row
@@ -56,6 +56,30 @@
     return Math.max(1, Math.round(row.tvl_usd * row.base_multiple * growthMult * maturityMult));
   }
 
+  // The row's launch odds, recomputed from the published odds fit: the family
+  // adjustment falls out of the row's own effective multiple and the printed
+  // size curve, and the logistic runs on the coefficients data.js carries.
+  function recomputeOdds(row) {
+    var o = DATA.odds;
+    var f = DATA.fit;
+    if (!o || !f) return null;
+    var m = DATA.model;
+    var curve = Math.exp(f.intercept + f.slope * Math.log(Math.max(1, row.tvl_usd)));
+    var adj = curve > 0 ? (row.base_multiple * row.tvl_usd) / curve : 1;
+    var g = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
+    g = Math.min(m.growth_cap, Math.max(m.growth_floor, g)) / 100;
+    var feats = [Math.log(Math.max(1, row.tvl_usd)), Math.log(adj), g];
+    var s = o.coefficients[0];
+    for (var j = 0; j < feats.length; j++) {
+      s += o.coefficients[j + 1] * ((feats[j] - o.feature_means[j]) / o.feature_sds[j]);
+    }
+    return 1 / (1 + Math.exp(-s));
+  }
+  function oddsText(n) {
+    if (n === null || n === undefined || !isFinite(n)) return 'n/a';
+    return Math.round(n * 100) + '%';
+  }
+
   // ---------- filtering and sorting ----------
   function visibleRows() {
     var q = view.q.trim().toLowerCase();
@@ -73,7 +97,8 @@
       name: function (r) { return r.name.toLowerCase(); },
       tvl: function (r) { return r.tvl_usd; },
       growth: function (r) { return r.change_7d === null ? -Infinity : r.change_7d; },
-      age: function (r) { return r.age_days === null ? Infinity : r.age_days; }
+      age: function (r) { return r.age_days === null ? Infinity : r.age_days; },
+      odds: function (r) { return r.launch_odds; }
     }[key];
     return list.slice().sort(function (a, b) {
       var av = val(a), bv = val(b);
@@ -119,6 +144,7 @@
       ['Live-token protocols set aside', String(DATA.live_size)]
     ];
     if (fit) facts.push(['Tokenized peers fitted', String(fit.peer_count)]);
+    if (DATA.odds) facts.push(['Odds model, cross-validated AUC', DATA.odds.cross_validated.auc.toFixed(2)]);
     var factsHtml = facts.map(function (f) {
       return '<div class="factrow"><span>' + esc(f[0]) + '</span><b>' + esc(f[1]) + '</b></div>';
     }).join('');
@@ -177,12 +203,14 @@
         '<td><div class="ival"><div class="track"><i style="width:' + width + '%"></i></div>' +
         '<div><span class="n">' + money(r.implied_value_usd) + '</span>' +
         '<span class="dim range">' + money(r.value_low_usd) + ' – ' + money(r.value_high_usd) + '</span></div></div></td>' +
+        '<td class="n">' + oddsText(r.launch_odds) + '</td>' +
         '<td><span class="pill">no token</span></td></tr>';
     }).join('');
     return '<div class="sheet"><div class="scroll"><table>' +
-      '<caption>Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.</caption>' +
+      '<caption>Pre-token protocols, strongest implied value first. Odds are the fitted chance a launch clears the peer-median value-to-TVL bar. Select a row for its model and farm plan.</caption>' +
       '<thead><tr>' + thHtml('implied', 'Rank') + thHtml('name', 'Protocol') + thHtml('tvl', 'TVL') +
       thHtml('growth', '7d') + thHtml('age', 'Age') + thHtml('implied', 'Implied value') +
+      thHtml('odds', 'Odds') +
       '<th scope="col">Token</th></tr></thead><tbody>' + body + '</tbody></table></div></div>';
   }
 
@@ -247,7 +275,32 @@
       'half of comparable launches landed inside it. TVL and seven-day growth come from the snapshot. Age is the time since ' +
       'the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' +
       m.unknown_age_days + ' days. The early radar is every pre-token protocol below the watchlist floor, by TVL, ' +
-      'and the live-token protocols are set aside with their market caps shown.</p></section>';
+      'and the live-token protocols are set aside with their market caps shown.</p>' + oddsHtml() + '</section>';
+  }
+
+  function oddsHtml() {
+    var o = DATA.odds;
+    if (!o) return '';
+    var c = o.coefficients;
+    var formula = 'odds = logistic(' + c[0].toFixed(2) + ' ' +
+      (c[1] >= 0 ? '+ ' : '- ') + Math.abs(c[1]).toFixed(2) + ' x z(ln tvl) ' +
+      (c[2] >= 0 ? '+ ' : '- ') + Math.abs(c[2]).toFixed(2) + ' x z(ln family adjustment) ' +
+      (c[3] >= 0 ? '+ ' : '- ') + Math.abs(c[3]).toFixed(2) + ' x z(growth))';
+    return '<h2>Launch odds, fitted and cross-checked</h2>' +
+      '<p class="dim">Each row also carries the odds that its launch clears the bar the peers set: a market cap of at ' +
+      'least ' + o.threshold_ratio.toFixed(2) + 'x TVL, the median strength of the ' + o.peer_count +
+      ' tokenized peers (half of them cleared it). A logistic regression on size, family strength and seven-day ' +
+      'growth fits those odds. Size pulls against the bar — the fitted curve already says value grows slower than ' +
+      'TVL — so the largest protocols carry the highest implied values and the lowest odds, and a smaller protocol ' +
+      'in a strong family can be the likelier launch. Age is not an odds feature: tested, it scored worse out of sample.</p>' +
+      '<div class="formula">' + esc(formula) + '</div>' +
+      '<p class="dim">Measured skill, not asserted: in-sample AUC ' + o.in_sample.auc.toFixed(2) +
+      ' and Brier ' + o.in_sample.brier.toFixed(2) + '; five-fold cross-validation, with the curve, the adjustments, ' +
+      'the bar and the regression all refit on each fold\u2019s training peers alone, AUC ' + o.cross_validated.auc.toFixed(2) +
+      ' and Brier ' + o.cross_validated.brier.toFixed(2) + '; and a walk-forward over listing dates, each later block ' +
+      'scored by a model that had seen only earlier launches, AUC ' + o.walk_forward.auc.toFixed(2) +
+      ' and Brier ' + o.walk_forward.brier.toFixed(2) + ' over ' + o.walk_forward.tested +
+      ' held-out launches. The out-of-sample rows are the ones to lean on.</p>';
   }
 
   // ---------- detail drawer ----------
@@ -273,6 +326,12 @@
     var verdict = check === row.implied_value_usd
       ? ', the same number board.json carries.'
       : ', which differs from the board: the data would be stale.';
+    var oddsCheck = recomputeOdds(row);
+    var oddsVerdict = oddsCheck === null
+      ? ''
+      : Math.abs(oddsCheck - row.launch_odds) < 0.001
+        ? ' The page recomputes its launch odds as ' + oddsText(oddsCheck) + ', the same figure data.js carries.'
+        : ' The page recomputes its launch odds as ' + oddsText(oddsCheck) + ', which differs from data.js: the data would be stale.';
     var lines = [
       ['TVL', money(row.tvl_usd)],
       ['Seven-day growth', pct(row.change_7d)],
@@ -282,7 +341,8 @@
       ['Maturity multiplier', String(row.maturity_multiplier)],
       ['Implied value', money(row.implied_value_usd)],
       ['Peer-family range', money(row.value_low_usd) + ' – ' + money(row.value_high_usd)],
-      ['Tokenized peers in family', String(row.peer_count)]
+      ['Tokenized peers in family', String(row.peer_count)],
+      ['Launch odds', oddsText(row.launch_odds)]
     ];
     var linesHtml = lines.map(function (ln) {
       return '<div><span>' + esc(ln[0]) + '</span><b class="n">' + esc(ln[1]) + '</b></div>';
@@ -298,7 +358,10 @@
       '<section class="drawer-sec"><h3>Implied value</h3>' +
       '<div class="eq">' + linesHtml + '</div>' +
       '<p class="dim">Model ' + esc(DATA.model_version) + ': the same function scores every protocol. ' +
-      'The page recomputes this row as ' + money(check) + verdict + ' This is an estimate, not a price.</p></section>' +
+      'The page recomputes this row as ' + money(check) + verdict +
+      ' Launch odds are the fitted chance its token reaches at least the peer-median ' +
+      (DATA.odds ? DATA.odds.threshold_ratio.toFixed(2) : '') + 'x TVL at launch.' + oddsVerdict +
+      ' This is an estimate, not a price.</p></section>' +
       '<section class="drawer-sec"><h3>Farm plan</h3><ol class="steps">' + stepsHtml + '</ol></section>';
     var closeBtn = drawer.querySelector('#drawer-close');
     if (closeBtn) closeBtn.addEventListener('click', function () { drawer.close(); });

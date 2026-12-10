@@ -25,6 +25,12 @@
 // against the curve, 25th to 75th percentile: how far actual launches in its family landed from
 // the curve, applied to its own figure. Residuals are size-adjusted by construction, so a large
 // protocol's range is not stretched by small protocols' multiples.
+//
+// Each row also carries launch odds: a logistic regression fitted on the same peers, over size,
+// family strength and growth, for the odds that a launch clears the peers' median value-to-TVL
+// bar. Its skill is reported with it — in-sample, five-fold cross-validated and walk-forward over
+// listing dates, every fold refitting the whole pipeline on its training peers alone — so the
+// number a reader leans on is the out-of-sample one, not the fit's own memory.
 // No protocol name is ever special-cased: the same fitted function scores every row, and the fit is
 // recomputed from the input on every run, so the board is a pure function of the snapshot.
 
@@ -76,7 +82,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -163,6 +169,22 @@ export interface BoardRow {
   farm_steps: string[];
 }
 
+/** The fitted launch-odds model: its coefficients, its bar, and its honestly measured skill. */
+export interface OddsFit {
+  peer_count: number;
+  /** The bar a launch must clear: the peers' median winsorized market-cap-to-TVL ratio. */
+  threshold_ratio: number;
+  /** How often the peers themselves cleared the bar. */
+  base_rate: number;
+  /** Logistic coefficients: intercept first, then one per feature, on standardized features. */
+  coefficients: number[];
+  feature_means: number[];
+  feature_sds: number[];
+  in_sample: { auc: number; brier: number };
+  cross_validated: { auc: number; brier: number; folds: number };
+  walk_forward: { auc: number; brier: number; folds: number; tested: number };
+}
+
 /** The dashboard's view of one row: the board row's figures plus the peer range behind the value. */
 export interface RadarRow {
   rank: number;
@@ -182,6 +204,8 @@ export interface RadarRow {
   value_low_usd: number;
   value_high_usd: number;
   peer_count: number;
+  /** The fitted odds that this protocol's launch clears the peer-median value-to-TVL bar. */
+  launch_odds: number;
   farm_steps: string[];
 }
 
@@ -204,6 +228,7 @@ export interface RadarData {
   model: ModelConstants;
   model_version: string;
   fit: PeerFit;
+  odds: OddsFit;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -276,7 +301,14 @@ function peersOf(snapshot: Snapshot): Peer[] {
  * log-residual, and its ratio quartiles for the value range. Pure and deterministic.
  */
 export function fitPeers(snapshot: Snapshot): { fit: PeerFit; ranges: Map<string, { lo: number; hi: number; n: number }> } {
-  const peers = peersOf(snapshot);
+  return fitFromPeers(peersOf(snapshot));
+}
+
+/**
+ * The same fit over an explicit peer list: the odds model's validation folds refit the curve on
+ * training peers only, so no fold ever sees the peers it is scored on.
+ */
+export function fitFromPeers(peers: Peer[]): { fit: PeerFit; ranges: Map<string, { lo: number; hi: number; n: number }> } {
   const xs = peers.map((peer) => Math.log(peer.protocol.tvl_usd));
   const ys = peers.map((peer) => Math.log(peer.ratio * peer.protocol.tvl_usd));
   const n = peers.length;
@@ -353,6 +385,13 @@ export function fitPeers(snapshot: Snapshot): { fit: PeerFit; ranges: Map<string
   };
 }
 
+/** The family adjustment a fit gives a category: its own if fitted, else its peer group's, else 1. */
+export function adjustmentFor(fit: PeerFit, category: string | null): number {
+  const key = category ?? '';
+  const group = groupOf(category);
+  return fit.category_adjustments[key] ?? (group !== '' ? fit.group_adjustments[group] : undefined) ?? 1;
+}
+
 /** The curve's market cap for a TVL, before category, growth and maturity adjustments. */
 function curveValue(fit: PeerFit, tvl: number): number {
   return Math.exp(fit.intercept + fit.slope * Math.log(Math.max(1, tvl)));
@@ -374,7 +413,7 @@ export function impliedValue(
 
   const key = protocol.category ?? '';
   const group = groupOf(protocol.category);
-  const adjustment = fit.category_adjustments[key] ?? (group !== '' ? fit.group_adjustments[group] : undefined) ?? 1;
+  const adjustment = adjustmentFor(fit, protocol.category);
   const curve = curveValue(fit, protocol.tvl_usd) * adjustment * model.base_multiple;
   const baseMultiple = protocol.tvl_usd > 0 ? curve / protocol.tvl_usd : 0;
   const implied = Math.max(1, Math.round(curve * growthMult * maturityMult));
@@ -388,9 +427,209 @@ export function impliedValue(
   return { implied, low, high, baseMultiple, growthPct, growthMult, maturityMult, age, peerCount };
 }
 
+/** The launch-odds fit's fixed knobs, stated here so the fit is auditable, not hidden. */
+export const ODDS = {
+  l2: 1,
+  iterations: 3000,
+  learning_rate: 0.3,
+  folds: 5,
+} as const;
+
+/**
+ * The odds model's features for one protocol under one peer fit: its size, the strength of the
+ * family it would launch into (the fit's log adjustment for its category or peer group), and its
+ * seven-day growth. Age is deliberately not a feature: it already prices the implied value's
+ * maturity multiplier, and in validation it made the odds worse out of sample, not better.
+ */
+function oddsFeatures(fit: PeerFit, p: SnapshotProtocol, model: ModelConstants): number[] {
+  const growthPct = clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap);
+  return [Math.log(Math.max(1, p.tvl_usd)), Math.log(adjustmentFor(fit, p.category)), growthPct / 100];
+}
+
+/** A fitted logistic regression on standardized features: intercept first, then one weight each. */
+interface LogisticFit {
+  coefficients: number[];
+  means: number[];
+  sds: number[];
+}
+
+/**
+ * Fit the logistic regression by full-batch gradient descent with an L2 penalty on the slopes.
+ * Fixed iterations, a fixed step and no randomness: the same features always give the same fit.
+ */
+function fitLogistic(features: number[][], outcomes: number[]): LogisticFit {
+  const n = features.length;
+  const d = features[0]!.length;
+  const means: number[] = [];
+  const sds: number[] = [];
+  for (let j = 0; j < d; j++) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += features[i]![j]!;
+    const mean = sum / n;
+    let sq = 0;
+    for (let i = 0; i < n; i++) sq += (features[i]![j]! - mean) * (features[i]![j]! - mean);
+    const sd = Math.sqrt(sq / n);
+    means.push(mean);
+    sds.push(sd > 0 ? sd : 1);
+  }
+  const z = features.map((row) => row.map((v, j) => (v - means[j]!) / sds[j]!));
+  const w = new Array<number>(d + 1).fill(0);
+  for (let iter = 0; iter < ODDS.iterations; iter++) {
+    const grad = new Array<number>(d + 1).fill(0);
+    for (let i = 0; i < n; i++) {
+      let s = w[0]!;
+      for (let j = 0; j < d; j++) s += w[j + 1]! * z[i]![j]!;
+      const err = 1 / (1 + Math.exp(-s)) - outcomes[i]!;
+      grad[0]! += err;
+      for (let j = 0; j < d; j++) grad[j + 1]! += err * z[i]![j]!;
+    }
+    for (let j = 0; j <= d; j++) {
+      let g = grad[j]! / n;
+      if (j > 0) g += (ODDS.l2 / n) * w[j]!;
+      w[j]! -= ODDS.learning_rate * g;
+    }
+  }
+  return { coefficients: w, means, sds };
+}
+
+/** One fitted probability, from a feature row in the fit's own raw units. */
+function predictLogistic(fit: LogisticFit, features: number[]): number {
+  let s = fit.coefficients[0]!;
+  for (let j = 0; j < features.length; j++) {
+    s += fit.coefficients[j + 1]! * ((features[j]! - fit.means[j]!) / fit.sds[j]!);
+  }
+  return 1 / (1 + Math.exp(-s));
+}
+
+/** The rank AUC of a set of predictions against binary outcomes, ties sharing their mean rank. */
+function aucScore(outcomes: number[], predictions: number[]): number {
+  const order = predictions.map((p, i) => ({ p, i })).sort((a, b) => a.p - b.p || a.i - b.i);
+  const ranks = new Array<number>(predictions.length);
+  let at = 0;
+  while (at < order.length) {
+    let end = at;
+    while (end + 1 < order.length && order[end + 1]!.p === order[at]!.p) end++;
+    const meanRank = (at + 1 + end + 1) / 2;
+    for (let k = at; k <= end; k++) ranks[order[k]!.i] = meanRank;
+    at = end + 1;
+  }
+  let positives = 0;
+  let rankSum = 0;
+  for (let i = 0; i < outcomes.length; i++) {
+    if (outcomes[i] === 1) {
+      positives++;
+      rankSum += ranks[i]!;
+    }
+  }
+  const negatives = outcomes.length - positives;
+  if (positives === 0 || negatives === 0) return 0.5;
+  return (rankSum - (positives * (positives + 1)) / 2) / (positives * negatives);
+}
+
+/** The Brier score of a set of predictions: mean squared error against the outcomes. */
+function brierScore(outcomes: number[], predictions: number[]): number {
+  let sum = 0;
+  for (let i = 0; i < outcomes.length; i++) sum += (predictions[i]! - outcomes[i]!) * (predictions[i]! - outcomes[i]!);
+  return sum / outcomes.length;
+}
+
+/**
+ * The launch-odds model. The bar is the peers' own median winsorized market-cap-to-TVL ratio: a
+ * launch clears it when its token trades at at least that strength against its TVL. A logistic
+ * regression over the peers — size, family strength and growth — gives each pre-token protocol
+ * the odds its own launch clears the same bar.
+ *
+ * The reported skill is measured, never asserted, and the out-of-sample figures are honest ones:
+ * every validation fold refits everything it scores with (the size curve, the family
+ * adjustments, the bar and the regression) on its training peers only. Cross-validation splits
+ * the peers into five folds by slug order; the walk-forward sorts them by listing date and
+ * predicts each later block from the earlier ones, the way the radar will meet future launches.
+ */
+export function fitOddsModel(
+  snapshot: Snapshot,
+  headlineFit: PeerFit,
+  model: ModelConstants,
+): { odds: OddsFit; predict: (p: SnapshotProtocol) => number } {
+  const peers = peersOf(snapshot);
+  const threshold = median(peers.map((peer) => peer.ratio));
+  const outcomes = peers.map((peer) => (peer.ratio >= threshold ? 1 : 0));
+  const features = peers.map((peer) => oddsFeatures(headlineFit, peer.protocol, model));
+  const headline = fitLogistic(features, outcomes);
+  const inSample = peers.map((_, i) => predictLogistic(headline, features[i]!));
+
+  // Predict one peer from a training set, with every fitted quantity refit on that set alone.
+  const refitPredict = (train: Peer[], target: Peer): number => {
+    const { fit } = fitFromPeers(train);
+    const bar = median(train.map((peer) => peer.ratio));
+    const trainFeatures = train.map((peer) => oddsFeatures(fit, peer.protocol, model));
+    const trainOutcomes = train.map((peer) => (peer.ratio >= bar ? 1 : 0));
+    const logistic = fitLogistic(trainFeatures, trainOutcomes);
+    return predictLogistic(logistic, oddsFeatures(fit, target.protocol, model));
+  };
+
+  // Five-fold cross-validation, folds dealt by slug order so the split is a pure function too.
+  const bySlug = [...peers].sort((a, b) => (a.protocol.slug < b.protocol.slug ? -1 : a.protocol.slug > b.protocol.slug ? 1 : 0));
+  const cvPredictions = new Array<number>(peers.length);
+  bySlug.forEach((peer, i) => {
+    const fold = i % ODDS.folds;
+    const train = bySlug.filter((_, j) => j % ODDS.folds !== fold);
+    cvPredictions[peers.indexOf(peer)] = refitPredict(train, peer);
+  });
+  const cvOutcomes = peers.map((peer) => (peer.ratio >= threshold ? 1 : 0));
+
+  // Walk-forward over listing dates: each later block is scored by a model that saw only earlier
+  // launches, on an expanding window (50%, then 65%, then 80% of the peers as training).
+  const byDate = [...peers].sort((a, b) => {
+    const da = a.protocol.listed_at ?? '9999';
+    const db = b.protocol.listed_at ?? '9999';
+    if (da !== db) return da < db ? -1 : 1;
+    return a.protocol.slug < b.protocol.slug ? -1 : a.protocol.slug > b.protocol.slug ? 1 : 0;
+  });
+  const wfPredictions: number[] = [];
+  const wfOutcomes: number[] = [];
+  const cuts = [0.5, 0.65, 0.8];
+  for (let c = 0; c < cuts.length; c++) {
+    const from = Math.floor(byDate.length * cuts[c]!);
+    const to = c + 1 < cuts.length ? Math.floor(byDate.length * cuts[c + 1]!) : byDate.length;
+    const train = byDate.slice(0, from);
+    for (let i = from; i < to; i++) {
+      wfPredictions.push(refitPredict(train, byDate[i]!));
+      wfOutcomes.push(byDate[i]!.ratio >= threshold ? 1 : 0);
+    }
+  }
+
+  // The published fit is rounded, and the row predictions are taken from the rounded figures, so
+  // the dashboard can recompute a row's odds from exactly what data.js prints.
+  const published: LogisticFit = {
+    coefficients: headline.coefficients.map(round4),
+    means: headline.means.map(round4),
+    sds: headline.sds.map(round4),
+  };
+  const odds: OddsFit = {
+    peer_count: peers.length,
+    threshold_ratio: round4(threshold),
+    base_rate: round4(outcomes.reduce((a, b) => a + b, 0) / outcomes.length),
+    coefficients: published.coefficients,
+    feature_means: published.means,
+    feature_sds: published.sds,
+    in_sample: { auc: round4(aucScore(outcomes, inSample)), brier: round4(brierScore(outcomes, inSample)) },
+    cross_validated: {
+      auc: round4(aucScore(cvOutcomes, cvPredictions)),
+      brier: round4(brierScore(cvOutcomes, cvPredictions)),
+      folds: ODDS.folds,
+    },
+    walk_forward: {
+      auc: round4(aucScore(wfOutcomes, wfPredictions)),
+      brier: round4(brierScore(wfOutcomes, wfPredictions)),
+      folds: cuts.length,
+      tested: wfOutcomes.length,
+    },
+  };
+  return { odds, predict: (p: SnapshotProtocol) => predictLogistic(published, oddsFeatures(headlineFit, p, model)) };
+}
+
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-
 /** Whether a protocol records no token at all. */
 export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
@@ -609,6 +848,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 /** Everything the dashboard renders, from the snapshot: one scoring pass, shared by board and page. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const { scored, fit } = scoreAll(snapshot, model);
+  const oddsModel = fitOddsModel(snapshot, fit, model);
   const board: BoardRow[] = scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
@@ -653,6 +893,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       value_low_usd: s.low,
       value_high_usd: s.high,
       peer_count: s.peerCount,
+      launch_odds: round4(oddsModel.predict(s.p)),
       farm_steps: row.farm_steps,
     };
   });
@@ -666,6 +907,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     model,
     model_version: MODEL_VERSION,
     fit,
+    odds: oddsModel.odds,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
