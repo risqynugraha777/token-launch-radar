@@ -110,6 +110,11 @@ tbody tr.sel { background: var(--accent-soft); }
 .track { width: 92px; height: 6px; background: var(--accent-soft); border-radius: 3px; overflow: hidden; flex: none; }
 .track i { display: block; height: 100%; background: var(--accent); }
 .range { display: block; font-size: 11px; }
+.verdict-farm { color: var(--accent); font-weight: 600; }
+.verdict-marginal { color: #9a6a12; }
+.verdict-marginal::before { background: #d9a441; }
+.verdict-skip { color: var(--bad); }
+.verdict-skip::before { background: var(--bad); }
 
 /* empty state */
 .blank { padding: 52px var(--pad); text-align: center; display: grid; gap: 10px; justify-items: center; }

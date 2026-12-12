@@ -90,6 +90,6 @@ const dossier = buildDossier(outputDir, {
 writeFileSync(join(outputDir, 'dossier.json'), dossier);
 
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+  `token radar: ${snapshot.protocols.length} protocols accounted (${radar.ledger.ranked} ranked, ${radar.ledger.token_live} token-live, ${radar.ledger.set_aside} set aside), ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored\n` +
     `token radar: wrote board.json, data.js, dashboard/, screenshots/ (${shots.length} images) and dossier.json to ${outputDir}\n`,
 );

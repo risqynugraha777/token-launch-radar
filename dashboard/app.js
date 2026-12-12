@@ -1,8 +1,12 @@
-// Token Launch Radar dashboard (radar-3).
+// Token Launch Radar dashboard (radar-4).
 // Static page: it renders window.RADAR, the data file main.ts writes next to
 // dashboard/ from the sealed snapshot. Nothing is fetched; every figure on
 // screen comes from that one file, and the detail view recomputes each row
 // from the row's own inputs to check the board's arithmetic in the open.
+// The cover leads with the evidence: the full 758-protocol ledger in three
+// lanes (198 ranked by value x odds, 416 token-live, 144 set aside with
+// reasons), the Huber size curve's held-out fold errors, and the launch-odds
+// model's cross-validated AUC/Brier on the 518 peers' own record.
 (function () {
   'use strict';
 
@@ -56,19 +60,23 @@
     return Math.max(1, Math.round(row.tvl_usd * row.base_multiple * growthMult * maturityMult));
   }
 
-  // The row's launch odds, recomputed from the published odds fit: the family
-  // adjustment falls out of the row's own effective multiple and the printed
-  // size curve, and the logistic runs on the coefficients data.js carries.
+  // The row's launch odds, recomputed from the published odds fit: the same
+  // eight features the model fits (size, age, growth, chains, the category's
+  // token rate, and their quadratic terms), run on the coefficients and
+  // category rates data.js carries, so the page checks the board in the open.
   function recomputeOdds(row) {
     var o = DATA.odds;
-    var f = DATA.fit;
-    if (!o || !f) return null;
+    if (!o) return null;
     var m = DATA.model;
-    var curve = Math.exp(f.intercept + f.slope * Math.log(Math.max(1, row.tvl_usd)));
-    var adj = curve > 0 ? (row.base_multiple * row.tvl_usd) / curve : 1;
+    var logTvl = Math.log(Math.max(1, row.tvl_usd));
+    var age = row.age_days === null || row.age_days === undefined ? m.unknown_age_days : row.age_days;
+    var logAge = Math.log1p(age);
     var g = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
     g = Math.min(m.growth_cap, Math.max(m.growth_floor, g)) / 100;
-    var feats = [Math.log(Math.max(1, row.tvl_usd)), Math.log(adj), g];
+    var rate = (o.category_token_rates || {})[row.category || ''];
+    if (rate === undefined) rate = o.base_rate;
+    var feats = [logTvl, logAge, g, Math.min((row.chains || []).length, 10), rate,
+      logTvl * logTvl / 100, logAge * logAge / 10, age > 730 ? 1 : 0];
     var s = o.coefficients[0];
     for (var j = 0; j < feats.length; j++) {
       s += o.coefficients[j + 1] * ((feats[j] - o.feature_means[j]) / o.feature_sds[j]);
@@ -98,6 +106,7 @@
       tvl: function (r) { return r.tvl_usd; },
       growth: function (r) { return r.change_7d === null ? -Infinity : r.change_7d; },
       age: function (r) { return r.age_days === null ? Infinity : r.age_days; },
+      value: function (r) { return r.value_if_launched_usd; },
       odds: function (r) { return r.launch_odds; }
     }[key];
     return list.slice().sort(function (a, b) {
@@ -136,23 +145,25 @@
   }
 
   function ledeHtml() {
-    var fit = DATA.fit;
+    var L = DATA.ledger || { total: 758, ranked: DATA.board_size, token_live: DATA.live_size, set_aside: 0 };
+    var vt = DATA.value_tests;
+    var o = DATA.odds;
     var facts = [
-      ['Watchlist covered', DATA.watchlist_size + ' / ' + DATA.watchlist_size],
-      ['Pre-token rows scored', String(DATA.board_size)],
-      ['Early rows below the floor', String(DATA.early_size)],
-      ['Live-token protocols set aside', String(DATA.live_size)]
+      ['Ledger: every protocol accounted', L.total + ' = ' + L.ranked + ' ranked + ' + L.token_live + ' token-live + ' + L.set_aside + ' set aside'],
+      ['Watchlist covered', DATA.watchlist_size + ' / ' + DATA.watchlist_size + ' (inside the ranked lane)']
     ];
-    if (fit) facts.push(['Tokenized peers fitted', String(fit.peer_count)]);
-    if (DATA.odds) facts.push(['Odds model, cross-validated AUC', DATA.odds.cross_validated.auc.toFixed(2)]);
+    if (vt) facts.push(['Huber size curve, held-out miss', 'x' + vt.loo_fold.toFixed(2) + ' leave-one-out, x' + vt.walk_forward_fold.toFixed(2) + ' walk-forward']);
+    if (o) facts.push(['Launch odds, held-out skill', 'AUC ' + o.cross_validated.auc.toFixed(2) + ' / Brier ' + o.cross_validated.brier.toFixed(2) + ' on ' + o.peer_count + ' peers']);
     var factsHtml = facts.map(function (f) {
       return '<div class="factrow"><span>' + esc(f[0]) + '</span><b>' + esc(f[1]) + '</b></div>';
     }).join('');
     return '<section class="lede"><div class="lede-copy">' +
-      '<h1>' + DATA.watchlist_size + ' watchlist protocols, ranked by implied value</h1>' +
-      '<p>The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) +
-      'M of TVL and no token on record. The early radar adds ' + DATA.early_size +
-      ' pre-token protocols below that floor. Implied value is a model, not a promise.</p></div>' +
+      '<h1>' + L.ranked + ' pre-token protocols ranked by value x odds</h1>' +
+      '<p>Expected value is the ranking: what a token would be worth if launched, from a Huber ' +
+      'size curve fitted to the ' + (DATA.fit ? DATA.fit.peer_count : '') + ' protocols that already trade, ' +
+      'times the fitted odds it launches at all, from the ' + (o ? o.peer_count : '') + ' peers\u2019 own record. ' +
+      'The other ' + (L.token_live + L.set_aside) + ' protocols are in their lanes below, none dropped. ' +
+      'A model, not a promise.</p></div>' +
       '<div class="facts">' + factsHtml + '</div></section>';
   }
 
@@ -166,11 +177,12 @@
       '<input type="search" id="q" placeholder="Search name, category or chain" value="' + esc(view.q) + '"></div>' +
       '<div class="tool"><label for="category">Category</label>' +
       '<select id="category"><option value="all">All categories</option>' + opts + '</select></div>' +
-      '<div class="tool"><span class="tool-label">Token status</span><div class="seg">' +
-      '<button type="button" id="tab-board" class="' + (view.tab === 'board' ? 'on' : '') + '">Pre-token</button>' +
-      '<button type="button" id="tab-live" class="' + (view.tab === 'live' ? 'on' : '') + '">Live token</button>' +
+      '<div class="tool"><span class="tool-label">Lane</span><div class="seg">' +
+      '<button type="button" id="tab-board" class="' + (view.tab === 'board' ? 'on' : '') + '">Ranked ' + DATA.board_size + '</button>' +
+      '<button type="button" id="tab-live" class="' + (view.tab === 'live' ? 'on' : '') + '">Token live ' + DATA.live.length + '</button>' +
+      '<button type="button" id="tab-aside" class="' + (view.tab === 'aside' ? 'on' : '') + '">Set aside ' + (DATA.aside || []).length + '</button>' +
       '</div></div>' +
-      '<span class="rowcount">' + (view.tab === 'board' ? count + ' rows shown' : DATA.live.length + ' live-token protocols') + '</span>' +
+      '<span class="rowcount">' + (view.tab === 'board' ? count + ' rows shown' : view.tab === 'live' ? DATA.live.length + ' token-live protocols' : (DATA.aside || []).length + ' set aside, each with its reason') + '</span>' +
       '</div>';
   }
 
@@ -194,7 +206,7 @@
       var gcls = g === null ? '' : g >= 0 ? 'up' : 'down';
       var width = Math.max(3, Math.round((r.implied_value_usd / top) * 100));
       return '<tr data-slug="' + esc(r.slug) + '" tabindex="0" class="' + (view.slug === r.slug ? 'sel' : '') + '">' +
-        '<td class="n">' + r.rank + '</td>' +
+        '<td class="n">' + r.rank + '<span class="dim range">rank ' + r.rank_low + '–' + r.rank_high + '</span></td>' +
         '<td><div class="pname"><b>' + esc(r.name) + '</b>' +
         '<span class="dim">' + esc(r.category || 'Other') + ' on ' + esc(chainText(r)) + '</span></div></td>' +
         '<td class="n">' + money(r.tvl_usd) + '</td>' +
@@ -203,19 +215,39 @@
         '<td><div class="ival"><div class="track"><i style="width:' + width + '%"></i></div>' +
         '<div><span class="n">' + money(r.implied_value_usd) + '</span>' +
         '<span class="dim range">' + money(r.value_low_usd) + ' – ' + money(r.value_high_usd) + '</span></div></div></td>' +
+        '<td class="n">' + money(r.value_if_launched_usd) + '</td>' +
         '<td class="n">' + oddsText(r.launch_odds) + '</td>' +
-        '<td><span class="pill">no token</span></td></tr>';
+        '<td><span class="pill verdict-' + esc((r.farm_verdict || '').toLowerCase()) + '">' + esc(r.farm_verdict || '') +
+        ' $' + Math.round(r.farm_net_per_hour_usd || 0) + '/h</span></td></tr>';
     }).join('');
     return '<div class="sheet"><div class="scroll"><table>' +
-      '<caption>Pre-token protocols, strongest implied value first. Odds are the fitted chance a launch clears the peer-median value-to-TVL bar. Select a row for its model and farm plan.</caption>' +
+      '<caption>Ranked lane: every rankable pre-token protocol, strongest expected value first. Expected value = value if launched x launch odds; the rank range is a bootstrap over the value peers. Select a row for its model and farm plan.</caption>' +
       '<thead><tr>' + thHtml('implied', 'Rank') + thHtml('name', 'Protocol') + thHtml('tvl', 'TVL') +
-      thHtml('growth', '7d') + thHtml('age', 'Age') + thHtml('implied', 'Implied value') +
-      thHtml('odds', 'Odds') +
-      '<th scope="col">Token</th></tr></thead><tbody>' + body + '</tbody></table></div></div>';
+      thHtml('growth', '7d') + thHtml('age', 'Age') + thHtml('implied', 'Expected value') +
+      thHtml('value', 'Value if launched') + thHtml('odds', 'Odds') +
+      '<th scope="col">Farm verdict</th></tr></thead><tbody>' + body + '</tbody></table></div></div>';
+  }
+
+  function asideHtml() {
+    var body = (DATA.aside || []).map(function (r) {
+      var g = r.change_7d;
+      var gcls = g !== null && g >= 0 ? 'up' : 'down';
+      return '<tr><td class="n">aside</td>' +
+        '<td><div class="pname"><b>' + esc(r.name) + '</b>' +
+        '<span class="dim">' + esc(r.category || 'Other') + ' on ' + esc(chainText(r)) + '</span></div></td>' +
+        '<td class="n">' + money(r.tvl_usd) + '</td>' +
+        '<td class="n ' + gcls + '">' + pct(g) + '</td>' +
+        '<td>' + esc(r.reason) + '</td></tr>';
+    }).join('');
+    return '<div class="sheet"><div class="scroll"><table>' +
+      '<caption>Set aside: pre-token on record, but a product of a token that already trades, a versioned pool, or an exchange product. Counted in the ledger, never ranked, each with its reason.</caption>' +
+      '<thead><tr><th scope="col">Lane</th><th scope="col">Protocol</th><th scope="col">TVL</th>' +
+      '<th scope="col">7d</th><th scope="col">Why set aside</th></tr></thead>' +
+      '<tbody>' + body + '</tbody></table></div></div>';
   }
 
   function liveHtml() {
-    var body = DATA.live.map(function (r) {
+    var body = DATA.live.slice(0, 100).map(function (r) {
       var g = r.change_7d;
       var gcls = g !== null && g >= 0 ? 'up' : 'down';
       return '<tr><td class="n">live</td>' +
@@ -227,7 +259,7 @@
         '<td><span class="pill">already trades</span></td></tr>';
     }).join('');
     return '<div class="sheet"><div class="scroll"><table>' +
-      '<caption>Token live: these protocols already trade, so their market cap is a fact, not a model. They are set aside from the pre-token ranking.</caption>' +
+      '<caption>Token live: all ' + DATA.live.length + ' protocols that already record a token, largest market caps first (top 100 shown). Their market cap is a fact, not a model; they are never mixed into the ranking.</caption>' +
       '<thead><tr><th scope="col">Status</th><th scope="col">Protocol</th><th scope="col">TVL</th>' +
       '<th scope="col">7d</th><th scope="col">Market cap</th><th scope="col">Token</th></tr></thead>' +
       '<tbody>' + body + '</tbody></table></div></div>';
@@ -241,66 +273,60 @@
   function modelHtml() {
     var m = DATA.model;
     var f = DATA.fit;
+    var vt = DATA.value_tests;
     if (!f) return '';
     var catNames = Object.keys(f.category_adjustments).sort(function (a, b) {
       return f.category_adjustments[b] - f.category_adjustments[a];
     });
-    var grpNames = Object.keys(f.group_adjustments).sort(function (a, b) {
-      return f.group_adjustments[b] - f.group_adjustments[a];
-    });
     var catChips = catNames.map(function (c) {
       return chipHtml(c, f.category_adjustments[c], (f.category_peers || {})[c]);
     }).join('');
-    var grpChips = grpNames.map(function (g) {
-      return chipHtml(g, f.group_adjustments[g], null);
-    }).join('');
-    var formula = 'implied = round( exp(' + f.intercept.toFixed(4) + ' + ' + f.slope.toFixed(4) +
+    var formula = 'expected = round( exp(' + f.intercept.toFixed(4) + ' + ' + f.slope.toFixed(4) +
       ' x ln(tvl_usd)) x family adjustment x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap +
       ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days +
-      ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )';
+      ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') x launch odds )';
     return '<section class="sheet modelbox">' +
-      '<h2>How implied value is computed</h2>' +
-      '<p class="dim">The multiple is not a constant. It is fitted from the ' + f.peer_count +
-      ' protocols in this same snapshot that already trade a token: a least-squares fit of log(market cap) on log(TVL). ' +
-      'Value grows slower than TVL (slope ' + f.slope.toFixed(2) + '), so a flat multiple would overvalue the largest protocols; ' +
-      'the peers median market cap is ' + f.global_median_ratio.toFixed(2) + 'x TVL. Each category is then adjusted by its own peers ' +
-      'median residual, shrunk toward the curve when peers are few, and thin categories fall back to a peer group. ' +
-      'No protocol name is special-cased, and no row is hand-picked.</p>' +
+      '<h2>How expected value is computed, and how well it held out</h2>' +
+      '<p class="dim">Value if launched is a Huber size curve fitted to the ' + f.peer_count +
+      ' protocols in this snapshot that already trade: log(market cap) on log(TVL), iteratively ' +
+      'reweighted so one wild launch cannot bend it. Slope ' + f.slope.toFixed(2) + ': value grows slower ' +
+      'than TVL, so a flat multiple would overvalue the giants; the peers median market cap is ' +
+      f.global_median_ratio.toFixed(2) + 'x TVL. Each category keeps its peers median residual, shrunk ' +
+      'when peers are few; thin categories fall back to a peer group. No name is special-cased.</p>' +
       '<div class="formula">' + esc(formula) + '</div>' +
+      (vt ? '<p class="dim">Held out two ways on the peers themselves, curve refit each time: ' +
+      'leave-one-out median miss x' + vt.loo_fold.toFixed(2) + ' (plain least squares x' + vt.ols_loo_fold.toFixed(2) +
+      ', which is why Huber is the curve), and walk-forward over listing dates x' + vt.walk_forward_fold.toFixed(2) +
+      ' over ' + vt.walk_forward_tested + ' later launches predicted from earlier ones. Half of held-out ' +
+      'launches landed within that factor. Growth and maturity terms stay only because they improved ' +
+      'the leave-one-out miss when added. The range on each row is its peer family residual quartiles, ' +
+      'and the rank range is a 200-resample bootstrap over the value peers with odds held.</p>' : '') +
       '<p class="dim">Category adjustments (multiplier on the curve):</p>' +
-      '<div class="tags">' + catChips + '</div>' +
-      '<p class="dim">Peer-group fallbacks for thin categories:</p>' +
-      '<div class="tags">' + grpChips + '</div>' +
-      '<p class="dim">The range on each row is the interquartile spread of its own peer family residuals around the curve: ' +
-      'half of comparable launches landed inside it. TVL and seven-day growth come from the snapshot. Age is the time since ' +
-      'the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' +
-      m.unknown_age_days + ' days. The early radar is every pre-token protocol below the watchlist floor, by TVL, ' +
-      'and the live-token protocols are set aside with their market caps shown.</p>' + oddsHtml() + '</section>';
+      '<div class="tags">' + catChips + '</div>' + oddsHtml() + '</section>';
   }
 
   function oddsHtml() {
     var o = DATA.odds;
     if (!o) return '';
     var c = o.coefficients;
-    var formula = 'odds = logistic(' + c[0].toFixed(2) + ' ' +
-      (c[1] >= 0 ? '+ ' : '- ') + Math.abs(c[1]).toFixed(2) + ' x z(ln tvl) ' +
-      (c[2] >= 0 ? '+ ' : '- ') + Math.abs(c[2]).toFixed(2) + ' x z(ln family adjustment) ' +
-      (c[3] >= 0 ? '+ ' : '- ') + Math.abs(c[3]).toFixed(2) + ' x z(growth))';
-    return '<h2>Launch odds, fitted and cross-checked</h2>' +
-      '<p class="dim">Each row also carries the odds that its launch clears the bar the peers set: a market cap of at ' +
-      'least ' + o.threshold_ratio.toFixed(2) + 'x TVL, the median strength of the ' + o.peer_count +
-      ' tokenized peers (half of them cleared it). A logistic regression on size, family strength and seven-day ' +
-      'growth fits those odds. Size pulls against the bar — the fitted curve already says value grows slower than ' +
-      'TVL — so the largest protocols carry the highest implied values and the lowest odds, and a smaller protocol ' +
-      'in a strong family can be the likelier launch. Age is not an odds feature: tested, it scored worse out of sample.</p>' +
+    var names = ['ln tvl', 'ln age', 'growth', 'chains', 'category token rate', 'ln tvl squared', 'ln age squared', 'age over 2y'];
+    var formula = 'odds = logistic(' + c[0].toFixed(2) + names.map(function (n, j) {
+      return ' ' + (c[j + 1] >= 0 ? '+ ' : '- ') + Math.abs(c[j + 1]).toFixed(2) + ' x z(' + n + ')';
+    }).join('') + ')';
+    return '<h2>Launch odds from the peers\u2019 own record</h2>' +
+      '<p class="dim">Of the ' + o.peer_count + ' protocols with a known listing date that are token-live or ' +
+      'in the ranked lane, ' + o.launched_count + ' record a token (' + Math.round(o.base_rate * 100) + '%). ' +
+      'A logistic regression on size, age with no token, growth, chain count and the category\u2019s own ' +
+      'token rate estimates the odds a ranked protocol joins them. Set-aside categories never enter ' +
+      'the peer set, so a bridge product of a trading token cannot inflate a ranked row\u2019s odds.</p>' +
       '<div class="formula">' + esc(formula) + '</div>' +
       '<p class="dim">Measured skill, not asserted: in-sample AUC ' + o.in_sample.auc.toFixed(2) +
-      ' and Brier ' + o.in_sample.brier.toFixed(2) + '; five-fold cross-validation, with the curve, the adjustments, ' +
-      'the bar and the regression all refit on each fold\u2019s training peers alone, AUC ' + o.cross_validated.auc.toFixed(2) +
-      ' and Brier ' + o.cross_validated.brier.toFixed(2) + '; and a walk-forward over listing dates, each later block ' +
-      'scored by a model that had seen only earlier launches, AUC ' + o.walk_forward.auc.toFixed(2) +
-      ' and Brier ' + o.walk_forward.brier.toFixed(2) + ' over ' + o.walk_forward.tested +
-      ' held-out launches. The out-of-sample rows are the ones to lean on.</p>';
+      ' / Brier ' + o.in_sample.brier.toFixed(2) + '; held out two ways with category rates and regression ' +
+      'refit per fold, 5-fold AUC ' + o.cross_validated.auc.toFixed(2) + ' / Brier ' + o.cross_validated.brier.toFixed(2) +
+      ' and 10-fold AUC ' + o.cross_validated_10.auc.toFixed(2) + ' / Brier ' + o.cross_validated_10.brier.toFixed(2) +
+      '. The farm verdict prices each plan net per active hour under one stated scenario: the position ' +
+      'earns 0.002% of expected launch value, pays its gas and a 5% carry on tied-up capital; ' +
+      'FARM clears $25/hour, MARGINAL clears zero, else SKIP.</p>';
   }
 
   // ---------- detail drawer ----------
@@ -322,11 +348,11 @@
     if (!row) return;
     view.slug = slug;
     writeHash();
-    var check = recompute(row);
-    var verdict = check === row.implied_value_usd
+    var oddsCheck = recomputeOdds(row);
+    var check = oddsCheck === null ? recompute(row) : Math.max(1, Math.round(recompute(row) * oddsCheck));
+    var verdict = Math.abs(check - row.implied_value_usd) <= 1
       ? ', the same number board.json carries.'
       : ', which differs from the board: the data would be stale.';
-    var oddsCheck = recomputeOdds(row);
     var oddsVerdict = oddsCheck === null
       ? ''
       : Math.abs(oddsCheck - row.launch_odds) < 0.001
@@ -336,13 +362,16 @@
       ['TVL', money(row.tvl_usd)],
       ['Seven-day growth', pct(row.change_7d)],
       ['Age with no token', ageText(row.age_days)],
-      ['Effective multiple from the peer fit', row.base_multiple.toFixed(4) + 'x TVL'],
+      ['Effective multiple from the Huber fit', row.base_multiple.toFixed(4) + 'x TVL'],
       ['Growth multiplier', String(row.growth_multiplier)],
       ['Maturity multiplier', String(row.maturity_multiplier)],
-      ['Implied value', money(row.implied_value_usd)],
+      ['Value if launched', money(row.value_if_launched_usd)],
+      ['Launch odds (518 peers)', oddsText(row.launch_odds)],
+      ['Expected value (value x odds)', money(row.implied_value_usd)],
       ['Peer-family range', money(row.value_low_usd) + ' – ' + money(row.value_high_usd)],
-      ['Tokenized peers in family', String(row.peer_count)],
-      ['Launch odds', oddsText(row.launch_odds)]
+      ['Bootstrap rank range', row.rank_low + ' – ' + row.rank_high],
+      ['Farm verdict', row.farm_verdict + ' at $' + Math.round(row.farm_net_per_hour_usd) + ' net per active hour'],
+      ['Tokenized peers in family', String(row.peer_count)]
     ];
     var linesHtml = lines.map(function (ln) {
       return '<div><span>' + esc(ln[0]) + '</span><b class="n">' + esc(ln[1]) + '</b></div>';
@@ -355,12 +384,10 @@
       '<p class="dim">' + esc(row.category || 'Other') + ' on ' +
       esc(row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') + '</p></div>' +
       '<button type="button" class="btn" id="drawer-close">Close</button></div>' +
-      '<section class="drawer-sec"><h3>Implied value</h3>' +
+      '<section class="drawer-sec"><h3>Expected value = value if launched x odds</h3>' +
       '<div class="eq">' + linesHtml + '</div>' +
       '<p class="dim">Model ' + esc(DATA.model_version) + ': the same function scores every protocol. ' +
-      'The page recomputes this row as ' + money(check) + verdict +
-      ' Launch odds are the fitted chance its token reaches at least the peer-median ' +
-      (DATA.odds ? DATA.odds.threshold_ratio.toFixed(2) : '') + 'x TVL at launch.' + oddsVerdict +
+      'The page recomputes this row as ' + money(check) + verdict + oddsVerdict +
       ' This is an estimate, not a price.</p></section>' +
       '<section class="drawer-sec"><h3>Farm plan</h3><ol class="steps">' + stepsHtml + '</ol></section>';
     var closeBtn = drawer.querySelector('#drawer-close');
@@ -376,7 +403,7 @@
   function render() {
     var count = visibleRows().length;
     var html = '<div class="wrap">' + headerHtml() + ledeHtml() + controlsHtml(count) +
-      (view.tab === 'board' ? boardHtml() : liveHtml()) +
+      (view.tab === 'board' ? boardHtml() : view.tab === 'live' ? liveHtml() : asideHtml()) +
       (view.tab === 'board' ? modelHtml() : '') + '</div>';
     root.innerHTML = html;
     root.setAttribute('aria-busy', 'false');
@@ -396,6 +423,8 @@
     if (tb) tb.addEventListener('click', function () { view.tab = 'board'; render(); });
     var tl = document.getElementById('tab-live');
     if (tl) tl.addEventListener('click', function () { view.tab = 'live'; render(); });
+    var ta = document.getElementById('tab-aside');
+    if (ta) ta.addEventListener('click', function () { view.tab = 'aside'; render(); });
     var cf = document.getElementById('clear-filters');
     if (cf) cf.addEventListener('click', function () { view.q = ''; view.category = 'all'; writeHash(); render(); });
     Array.prototype.forEach.call(root.querySelectorAll('.thbtn'), function (btn) {
